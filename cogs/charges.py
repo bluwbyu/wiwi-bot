@@ -6,7 +6,7 @@ from discord import app_commands
 from discord.ext import commands
 
 import db
-from views import CreateChargeModal, format_thb
+from views import UserSelectView, format_thb
 
 
 class ChargesCog(commands.Cog):
@@ -17,7 +17,10 @@ class ChargesCog(commands.Cog):
 
     @wiwi.command(name="charge", description="Create a new charge request")
     async def charge(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(CreateChargeModal())
+        view = UserSelectView()
+        await interaction.response.send_message(
+            "Select who should pay:", view=view, ephemeral=True
+        )
 
     @wiwi.command(name="owed", description="View charges you owe (unpaid)")
     async def owed(self, interaction: discord.Interaction):

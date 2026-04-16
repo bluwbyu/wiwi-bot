@@ -7,95 +7,48 @@ import discord
 import db
 
 
-MENTION_RE = re.compile(r"<@!?(\d+)>")
-# Match <@id> followed by optional whitespace then a number (with optional decimals)
-MENTION_AMOUNT_RE = re.compile(r"<@!?(\d+)>\s*([\d,]+(?:\.\d+)?)")
-
-
-def parse_mentions(text: str) -> list[str]:
-    """Extract user IDs from <@123> or <@!123> mentions in text."""
-    return MENTION_RE.findall(text)
-
-
-class SplitParseError(ValueError):
-    pass
-
-
-def parse_split(text: str, total: float) -> tuple[list[str], list[float], bool]:
-    """
-    Parse mention + amount from text.
-
-    Returns (debtor_ids, amounts, is_custom)
-    - is_custom = True: amount found after every mention — use specified amounts
-    - is_custom = False: no amounts — split total equally
-
-    Error cases:
-    - No mentions found
-    - Amounts specified for some but not all (must be all-or-nothing)
-    - Per-person sum != total (in custom mode, tolerance 0.01)
-    - Duplicate mentions
-    """
-    all_mentions = parse_mentions(text)
-    if not all_mentions:
-        raise SplitParseError(
-            "No mentions found — tag users with @user so Discord converts them to mentions"
-        )
-
-    # Check for duplicates
-    seen = set()
-    for m in all_mentions:
-        if m in seen:
-            raise SplitParseError(f"<@{m}> is tagged more than once — duplicates not allowed")
-        seen.add(m)
-
-    # Find mention+amount pairs (mentions followed by a number)
-    pairs = MENTION_AMOUNT_RE.findall(text)
-    mentions_with_amount = {uid for uid, _ in pairs}
-
-    if not mentions_with_amount:
-        # No amounts specified — split equally
-        # Remainder goes to the first person (e.g. 100/3 = 33.34, 33.33, 33.33)
-        n = len(all_mentions)
-        total_cents = round(total * 100)
-        base_cents = total_cents // n
-        remainder_cents = total_cents - base_cents * n
-        amounts = [base_cents / 100] * n
-        amounts[0] = (base_cents + remainder_cents) / 100
-        return all_mentions, amounts, False
-
-    # Custom mode: must specify amount for every mention (all-or-nothing)
-    if len(mentions_with_amount) != len(all_mentions):
-        missing = [m for m in all_mentions if m not in mentions_with_amount]
-        raise SplitParseError(
-            f"When using custom amounts, you must specify for everyone "
-            f"(missing: {', '.join('<@'+m+'>' for m in missing)})"
-        )
-
-    # Parse in order of appearance
-    debtor_ids: list[str] = []
-    amounts: list[float] = []
-    for uid, amt_str in pairs:
-        try:
-            amt = float(amt_str.replace(",", ""))
-        except ValueError:
-            raise SplitParseError(f"Cannot parse amount for <@{uid}>: '{amt_str}'")
-        if amt <= 0:
-            raise SplitParseError(f"Amount for <@{uid}> must be > 0")
-        debtor_ids.append(uid)
-        amounts.append(round(amt, 2))
-
-    # Validate sum == total (tolerance 0.01)
-    s = round(sum(amounts), 2)
-    if abs(s - total) > 0.01:
-        raise SplitParseError(
-            f"Per-person total ({format_thb(s)}) doesn't match the overall total ({format_thb(total)})"
-        )
-
-    return debtor_ids, amounts, True
-
-
 def format_thb(amount: float) -> str:
     return f"{amount:,.2f} ฿"
+
+
+def split_equal(total: float, n: int) -> list[float]:
+    """Split total equally among n people. Remainder goes to the first person."""
+    total_cents = round(total * 100)
+    base_cents = total_cents // n
+    remainder_cents = total_cents - base_cents * n
+    amounts = [base_cents / 100] * n
+    amounts[0] = (base_cents + remainder_cents) / 100
+    return amounts
+
+
+def parse_custom_amounts(text: str, debtor_ids: list[str], total: float) -> list[float]:
+    """
+    Parse custom amounts from text like '100, 50, 50'.
+    Must have exactly len(debtor_ids) values and sum to total.
+    """
+    parts = [p.strip() for p in text.split(",") if p.strip()]
+    if len(parts) != len(debtor_ids):
+        raise ValueError(
+            f"Expected {len(debtor_ids)} amounts (one per person), got {len(parts)}"
+        )
+
+    amounts: list[float] = []
+    for i, part in enumerate(parts):
+        try:
+            amt = float(part.replace(",", ""))
+        except ValueError:
+            raise ValueError(f"Cannot parse amount '{part}'")
+        if amt <= 0:
+            raise ValueError(f"Amount must be > 0 (got '{part}')")
+        amounts.append(round(amt, 2))
+
+    s = round(sum(amounts), 2)
+    if abs(s - total) > 0.01:
+        raise ValueError(
+            f"Amounts sum to {format_thb(s)} but total is {format_thb(total)}"
+        )
+
+    return amounts
 
 
 def build_charge_embed(charge_row, members: dict[str, str]) -> discord.Embed:
@@ -126,6 +79,131 @@ def build_charge_embed(charge_row, members: dict[str, str]) -> discord.Embed:
     embed.add_field(name="Status", value=status_display[charge_row["status"]], inline=False)
     embed.set_footer(text=f"Charge ID: {charge_row['id']}")
     return embed
+
+
+class UserSelectView(discord.ui.View):
+    """Step 1: User select dropdown to pick debtors."""
+
+    def __init__(self):
+        super().__init__(timeout=120)
+
+    @discord.ui.select(
+        cls=discord.ui.UserSelect,
+        placeholder="Select who should pay...",
+        min_values=1,
+        max_values=10,
+    )
+    async def user_select(self, interaction: discord.Interaction, select: discord.ui.UserSelect):
+        selected_users = select.values
+        # Filter out bots and the creditor themselves
+        debtor_ids = []
+        debtor_names = []
+        for user in selected_users:
+            if user.bot:
+                continue
+            if user.id == interaction.user.id:
+                continue
+            debtor_ids.append(str(user.id))
+            debtor_names.append(user.display_name)
+
+        if not debtor_ids:
+            await interaction.response.send_message(
+                "You must select at least one other (non-bot) user", ephemeral=True
+            )
+            return
+
+        modal = CreateChargeModal(debtor_ids, debtor_names)
+        await interaction.response.send_modal(modal)
+
+
+class CreateChargeModal(discord.ui.Modal, title="Create a charge"):
+    title_input = discord.ui.TextInput(
+        label="Title",
+        placeholder="e.g. Lunch",
+        max_length=100,
+        required=True,
+    )
+    amount_input = discord.ui.TextInput(
+        label="Total amount (THB)",
+        placeholder="e.g. 200",
+        max_length=20,
+        required=True,
+    )
+    custom_amounts_input = discord.ui.TextInput(
+        label="Custom amounts (leave empty for equal split)",
+        placeholder="e.g. 100, 50, 50",
+        style=discord.TextStyle.short,
+        max_length=200,
+        required=False,
+    )
+
+    def __init__(self, debtor_ids: list[str], debtor_names: list[str]):
+        super().__init__()
+        self.debtor_ids = debtor_ids
+        self.debtor_names = debtor_names
+        # Update placeholder to show selected users
+        names = ", ".join(debtor_names)
+        self.custom_amounts_input.placeholder = f"One amount per person: {names}"
+
+    async def on_submit(self, interaction: discord.Interaction):
+        # Validate amount
+        try:
+            total = float(str(self.amount_input.value).replace(",", "").strip())
+            if total <= 0:
+                raise ValueError
+        except ValueError:
+            await interaction.response.send_message(
+                "Invalid amount — must be a number greater than 0", ephemeral=True
+            )
+            return
+
+        custom_text = str(self.custom_amounts_input.value).strip()
+        if custom_text:
+            # Custom split
+            try:
+                amounts = parse_custom_amounts(custom_text, self.debtor_ids, total)
+            except ValueError as e:
+                await interaction.response.send_message(f"❌ {e}", ephemeral=True)
+                return
+            is_custom = True
+        else:
+            # Equal split
+            amounts = split_equal(total, len(self.debtor_ids))
+            is_custom = False
+
+        creditor_id = str(interaction.user.id)
+        title = str(self.title_input.value).strip()
+        guild_id = str(interaction.guild_id)
+        channel_id = str(interaction.channel_id)
+
+        group_id, charge_ids = db.create_charges(
+            guild_id=guild_id,
+            channel_id=channel_id,
+            creditor_id=creditor_id,
+            debtor_ids=self.debtor_ids,
+            amounts=amounts,
+            title=title,
+        )
+
+        mode_label = "custom" if is_custom else f"split equally among {len(self.debtor_ids)}"
+        await interaction.response.send_message(
+            f"✅ Created **{title}** ({format_thb(total)}) — {mode_label}",
+            ephemeral=True,
+        )
+
+        members = await _resolve_members(interaction.guild, [creditor_id] + self.debtor_ids)
+
+        # 1 message per debtor (separate status tracking)
+        for cid in charge_ids:
+            charge = db.get_charge(cid)
+            embed = build_charge_embed(charge, members)
+            view = ChargeView(cid)
+            msg = await interaction.channel.send(
+                content=f"<@{charge['debtor_id']}>",
+                embed=embed,
+                view=view,
+            )
+            db.set_message_id([cid], str(msg.id))
 
 
 class ChargeView(discord.ui.View):
@@ -248,86 +326,3 @@ async def _resolve_members(guild: discord.Guild | None, user_ids: list[str]) -> 
                 continue
         out[uid] = member.mention
     return out
-
-
-class CreateChargeModal(discord.ui.Modal, title="Create a charge"):
-    title_input = discord.ui.TextInput(
-        label="Title",
-        placeholder="e.g. Lunch",
-        max_length=100,
-        required=True,
-    )
-    amount_input = discord.ui.TextInput(
-        label="Total amount (THB)",
-        placeholder="e.g. 200",
-        max_length=20,
-        required=True,
-    )
-    mentions_input = discord.ui.TextInput(
-        label="Tag people who should pay",
-        placeholder="Equal split: @A @B @C | Custom: @A 100, @B 50, @C 50",
-        style=discord.TextStyle.paragraph,
-        max_length=500,
-        required=True,
-    )
-
-    async def on_submit(self, interaction: discord.Interaction):
-        # Validate amount
-        try:
-            total = float(str(self.amount_input.value).replace(",", "").strip())
-            if total <= 0:
-                raise ValueError
-        except ValueError:
-            await interaction.response.send_message(
-                "Invalid amount — must be a number greater than 0", ephemeral=True
-            )
-            return
-
-        # Parse split (supports both equal and custom modes)
-        try:
-            debtor_ids, amounts, is_custom = parse_split(
-                str(self.mentions_input.value), total
-            )
-        except SplitParseError as e:
-            await interaction.response.send_message(f"❌ {e}", ephemeral=True)
-            return
-
-        creditor_id = str(interaction.user.id)
-        if creditor_id in debtor_ids:
-            await interaction.response.send_message(
-                "You can't charge yourself — tag other people", ephemeral=True
-            )
-            return
-
-        title = str(self.title_input.value).strip()
-        guild_id = str(interaction.guild_id)
-        channel_id = str(interaction.channel_id)
-
-        group_id, charge_ids = db.create_charges(
-            guild_id=guild_id,
-            channel_id=channel_id,
-            creditor_id=creditor_id,
-            debtor_ids=debtor_ids,
-            amounts=amounts,
-            title=title,
-        )
-
-        mode_label = "custom" if is_custom else f"split equally among {len(debtor_ids)}"
-        await interaction.response.send_message(
-            f"✅ Created **{title}** ({format_thb(total)}) — {mode_label}",
-            ephemeral=True,
-        )
-
-        members = await _resolve_members(interaction.guild, [creditor_id] + debtor_ids)
-
-        # 1 message per debtor (separate status tracking)
-        for cid in charge_ids:
-            charge = db.get_charge(cid)
-            embed = build_charge_embed(charge, members)
-            view = ChargeView(cid)
-            msg = await interaction.channel.send(
-                content=f"<@{charge['debtor_id']}>",
-                embed=embed,
-                view=view,
-            )
-            db.set_message_id([cid], str(msg.id))
