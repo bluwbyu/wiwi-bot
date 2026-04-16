@@ -240,6 +240,15 @@ async def get_reminder_days(guild_id: str, default: int) -> int:
     return row["reminder_days"] if row else default
 
 
+async def list_active_charge_ids() -> list[int]:
+    """Return IDs of all charges that still have active buttons (pending or paid_pending)."""
+    async with _pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT id FROM charges WHERE status IN ('pending', 'paid_pending') ORDER BY id"
+        )
+    return [r["id"] for r in rows]
+
+
 async def set_reminder_days(guild_id: str, days: int) -> None:
     async with _pool.acquire() as conn:
         await conn.execute(

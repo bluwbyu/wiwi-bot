@@ -28,8 +28,11 @@ class WiwiBot(commands.Bot):
         await self.load_extension("cogs.charges")
         await self.load_extension("cogs.reminders")
 
-        # Register a persistent view dispatcher — Discord matches by custom_id prefix
-        self.add_view(PersistentChargeDispatcher())
+        # Register persistent views for all active charges so buttons survive restarts
+        active_charges = await db.list_active_charge_ids()
+        for charge_id in active_charges:
+            self.add_view(ChargeView(charge_id))
+        log.info(f"Registered {len(active_charges)} persistent charge views")
 
         if GUILD_ID:
             guild = discord.Object(id=GUILD_ID)
@@ -48,53 +51,8 @@ class WiwiBot(commands.Bot):
         await super().close()
 
 
-class PersistentChargeDispatcher(discord.ui.View):
-    """
-    This view has no buttons of its own. It intercepts interactions from
-    persistent buttons whose custom_id starts with 'wiwi:' and delegates
-    to a fresh ChargeView created from the charge_id.
-    """
-
-    def __init__(self):
-        super().__init__(timeout=None)
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:  # type: ignore[override]
-        return True
-
-
-async def _dispatch_charge_interaction(bot: commands.Bot, interaction: discord.Interaction):
-    """Handle persistent button interactions via on_interaction."""
-    if interaction.type != discord.InteractionType.component:
-        return
-    cid = interaction.data.get("custom_id", "") if interaction.data else ""
-    if not cid.startswith("wiwi:"):
-        return
-    try:
-        _, action, charge_id_str = cid.split(":")
-        charge_id = int(charge_id_str)
-    except ValueError:
-        return
-
-    # Create a temporary view for this charge and find the matching button
-    view = ChargeView(charge_id)
-    button_map = {
-        "mark_paid": view.mark_paid_btn,
-        "confirm": view.confirm_btn,
-        "reject": view.reject_btn,
-    }
-    button = button_map.get(action)
-    if button is None:
-        return
-    await button.callback(interaction)
-
-
 async def main():
     bot = WiwiBot()
-
-    @bot.event
-    async def on_interaction(interaction: discord.Interaction):
-        await _dispatch_charge_interaction(bot, interaction)
-
     async with bot:
         await bot.start(DISCORD_TOKEN)
 
