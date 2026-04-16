@@ -1,4 +1,4 @@
-# Wiwi - Discord Charge Tracking Bot
+# wiwi 🥞 - Discord Charge Tracking Bot
 
 A Discord bot for tracking shared expenses between server members, with a two-step payment confirmation flow.
 
