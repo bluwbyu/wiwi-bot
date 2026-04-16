@@ -1,7 +1,6 @@
 """Discord UI components: Modals and Views for charges."""
 from __future__ import annotations
 
-import re
 import discord
 
 import db
@@ -33,7 +32,7 @@ def parse_custom_amounts(text: str, debtor_ids: list[str], total: float) -> list
         )
 
     amounts: list[float] = []
-    for i, part in enumerate(parts):
+    for part in parts:
         try:
             amt = float(part.replace(",", ""))
         except ValueError:
@@ -95,7 +94,6 @@ class UserSelectView(discord.ui.View):
     )
     async def user_select(self, interaction: discord.Interaction, select: discord.ui.UserSelect):
         selected_users = select.values
-        # Filter out bots and the creditor themselves
         debtor_ids = []
         debtor_names = []
         for user in selected_users:
@@ -141,12 +139,10 @@ class CreateChargeModal(discord.ui.Modal, title="Create a charge"):
         super().__init__()
         self.debtor_ids = debtor_ids
         self.debtor_names = debtor_names
-        # Update placeholder to show selected users
         names = ", ".join(debtor_names)
         self.custom_amounts_input.placeholder = f"One amount per person: {names}"
 
     async def on_submit(self, interaction: discord.Interaction):
-        # Validate amount
         try:
             total = float(str(self.amount_input.value).replace(",", "").strip())
             if total <= 0:
@@ -159,7 +155,6 @@ class CreateChargeModal(discord.ui.Modal, title="Create a charge"):
 
         custom_text = str(self.custom_amounts_input.value).strip()
         if custom_text:
-            # Custom split
             try:
                 amounts = parse_custom_amounts(custom_text, self.debtor_ids, total)
             except ValueError as e:
@@ -167,7 +162,6 @@ class CreateChargeModal(discord.ui.Modal, title="Create a charge"):
                 return
             is_custom = True
         else:
-            # Equal split
             amounts = split_equal(total, len(self.debtor_ids))
             is_custom = False
 
@@ -176,7 +170,7 @@ class CreateChargeModal(discord.ui.Modal, title="Create a charge"):
         guild_id = str(interaction.guild_id)
         channel_id = str(interaction.channel_id)
 
-        group_id, charge_ids = db.create_charges(
+        group_id, charge_ids = await db.create_charges(
             guild_id=guild_id,
             channel_id=channel_id,
             creditor_id=creditor_id,
@@ -193,9 +187,8 @@ class CreateChargeModal(discord.ui.Modal, title="Create a charge"):
 
         members = await _resolve_members(interaction.guild, [creditor_id] + self.debtor_ids)
 
-        # 1 message per debtor (separate status tracking)
         for cid in charge_ids:
-            charge = db.get_charge(cid)
+            charge = await db.get_charge(cid)
             embed = build_charge_embed(charge, members)
             view = ChargeView(cid)
             msg = await interaction.channel.send(
@@ -203,7 +196,7 @@ class CreateChargeModal(discord.ui.Modal, title="Create a charge"):
                 embed=embed,
                 view=view,
             )
-            db.set_message_id([cid], str(msg.id))
+            await db.set_message_id([cid], str(msg.id))
 
 
 class ChargeView(discord.ui.View):
@@ -220,25 +213,10 @@ class ChargeView(discord.ui.View):
         self.mark_paid_btn.custom_id = f"wiwi:mark_paid:{charge_id}"
         self.confirm_btn.custom_id = f"wiwi:confirm:{charge_id}"
         self.reject_btn.custom_id = f"wiwi:reject:{charge_id}"
-        self._sync_buttons()
-
-    def _sync_buttons(self) -> None:
-        """Show/hide buttons based on current charge status."""
-        charge = db.get_charge(self.charge_id)
-        if charge is None:
-            self.mark_paid_btn.disabled = True
-            self.confirm_btn.disabled = True
-            self.reject_btn.disabled = True
-            return
-
-        status = charge["status"]
-        self.mark_paid_btn.disabled = status != "pending"
-        self.confirm_btn.disabled = status != "paid_pending"
-        self.reject_btn.disabled = status != "paid_pending"
 
     @discord.ui.button(label="Mark as paid", style=discord.ButtonStyle.primary, emoji="💸")
     async def mark_paid_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        charge = db.get_charge(self.charge_id)
+        charge = await db.get_charge(self.charge_id)
         if charge is None:
             await interaction.response.send_message("Charge not found", ephemeral=True)
             return
@@ -247,7 +225,7 @@ class ChargeView(discord.ui.View):
                 "Only the debtor can press this button", ephemeral=True
             )
             return
-        if not db.mark_paid_pending(self.charge_id, str(interaction.user.id)):
+        if not await db.mark_paid_pending(self.charge_id, str(interaction.user.id)):
             await interaction.response.send_message(
                 "Update failed — may have already been pressed. Try refreshing.", ephemeral=True
             )
@@ -262,7 +240,7 @@ class ChargeView(discord.ui.View):
 
     @discord.ui.button(label="Confirm payment", style=discord.ButtonStyle.success, emoji="✅")
     async def confirm_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        charge = db.get_charge(self.charge_id)
+        charge = await db.get_charge(self.charge_id)
         if charge is None:
             await interaction.response.send_message("Charge not found", ephemeral=True)
             return
@@ -271,14 +249,14 @@ class ChargeView(discord.ui.View):
                 "Only the creditor can press this button", ephemeral=True
             )
             return
-        if not db.confirm_paid(self.charge_id, str(interaction.user.id)):
+        if not await db.confirm_paid(self.charge_id, str(interaction.user.id)):
             await interaction.response.send_message("Update failed", ephemeral=True)
             return
         await self._refresh_message(interaction, disable_all=True)
 
     @discord.ui.button(label="Not received", style=discord.ButtonStyle.danger, emoji="❌")
     async def reject_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        charge = db.get_charge(self.charge_id)
+        charge = await db.get_charge(self.charge_id)
         if charge is None:
             await interaction.response.send_message("Charge not found", ephemeral=True)
             return
@@ -287,7 +265,7 @@ class ChargeView(discord.ui.View):
                 "Only the creditor can press this button", ephemeral=True
             )
             return
-        if not db.reject_paid(self.charge_id, str(interaction.user.id)):
+        if not await db.reject_paid(self.charge_id, str(interaction.user.id)):
             await interaction.response.send_message("Update failed", ephemeral=True)
             return
         await self._refresh_message(interaction)
@@ -298,7 +276,7 @@ class ChargeView(discord.ui.View):
     async def _refresh_message(
         self, interaction: discord.Interaction, disable_all: bool = False
     ) -> None:
-        charge = db.get_charge(self.charge_id)
+        charge = await db.get_charge(self.charge_id)
         if charge is None:
             return
         members = await _resolve_members(interaction.guild, [charge["creditor_id"], charge["debtor_id"]])
@@ -308,7 +286,11 @@ class ChargeView(discord.ui.View):
             for item in self.children:
                 item.disabled = True
         else:
-            self._sync_buttons()
+            # Sync button states based on charge status
+            status = charge["status"]
+            self.mark_paid_btn.disabled = status != "pending"
+            self.confirm_btn.disabled = status != "paid_pending"
+            self.reject_btn.disabled = status != "paid_pending"
 
         await interaction.response.edit_message(embed=embed, view=self)
 

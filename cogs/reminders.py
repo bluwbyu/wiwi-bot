@@ -19,10 +19,9 @@ class RemindersCog(commands.Cog):
 
     @tasks.loop(hours=24)
     async def reminder_loop(self) -> None:
-        # Fetch broadly (1 day old+), then filter per-guild using guild-specific threshold
-        stale = db.list_stale_pending(days=1)
+        stale = await db.list_stale_pending(days=1)
         for row in stale:
-            guild_threshold = db.get_reminder_days(row["guild_id"], REMINDER_DAYS)
+            guild_threshold = await db.get_reminder_days(row["guild_id"], REMINDER_DAYS)
             age_days = self._age_days(row["created_at"])
             if age_days < guild_threshold:
                 continue
@@ -36,17 +35,19 @@ class RemindersCog(commands.Cog):
                     f"({format_thb(row['amount'])}) to <@{row['creditor_id']}> "
                     f"— overdue for {int(age_days)} days"
                 )
-                db.mark_reminded(row["id"])
+                await db.mark_reminded(row["id"])
             except (discord.Forbidden, discord.HTTPException):
                 continue
 
     @staticmethod
     def _age_days(created_at) -> float:
-        from datetime import datetime
-        # sqlite3 may return datetime or string depending on detect_types
+        from datetime import datetime, timezone
         if isinstance(created_at, str):
             created_at = datetime.fromisoformat(created_at.replace(" ", "T"))
-        delta = datetime.utcnow() - created_at
+        now = datetime.now(timezone.utc)
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        delta = now - created_at
         return delta.total_seconds() / 86400
 
     @reminder_loop.before_loop

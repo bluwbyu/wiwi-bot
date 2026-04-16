@@ -8,7 +8,7 @@ import discord
 from discord.ext import commands
 
 import db
-from config import DISCORD_TOKEN, GUILD_ID
+from config import DISCORD_TOKEN, GUILD_ID, DATABASE_URL
 from views import ChargeView
 
 
@@ -24,7 +24,7 @@ class WiwiBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self) -> None:
-        db.init_db()
+        await db.init_db(DATABASE_URL)
         await self.load_extension("cogs.charges")
         await self.load_extension("cogs.reminders")
 
@@ -42,6 +42,10 @@ class WiwiBot(commands.Bot):
 
     async def on_ready(self):
         log.info(f"Logged in as {self.user} (id={self.user.id})")
+
+    async def close(self):
+        await db.close_db()
+        await super().close()
 
 
 class PersistentChargeDispatcher(discord.ui.View):

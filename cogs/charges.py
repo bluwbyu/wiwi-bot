@@ -6,7 +6,7 @@ from discord import app_commands
 from discord.ext import commands
 
 import db
-from views import UserSelectView, format_thb
+from views import UserSelectView, ChargeView, build_charge_embed, _resolve_members, format_thb
 
 
 class ChargesCog(commands.Cog):
@@ -24,7 +24,7 @@ class ChargesCog(commands.Cog):
 
     @wiwi.command(name="owed", description="View charges you owe (unpaid)")
     async def owed(self, interaction: discord.Interaction):
-        rows = db.list_owed_by(str(interaction.user.id), str(interaction.guild_id))
+        rows = await db.list_owed_by(str(interaction.user.id), str(interaction.guild_id))
         if not rows:
             await interaction.response.send_message(
                 "🎉 You have no outstanding charges", ephemeral=True
@@ -50,7 +50,7 @@ class ChargesCog(commands.Cog):
 
     @wiwi.command(name="charges", description="View charges you've created for others")
     async def charges(self, interaction: discord.Interaction):
-        rows = db.list_charges_by(str(interaction.user.id), str(interaction.guild_id))
+        rows = await db.list_charges_by(str(interaction.user.id), str(interaction.guild_id))
         if not rows:
             await interaction.response.send_message(
                 "You have no outstanding charge requests", ephemeral=True
@@ -77,7 +77,7 @@ class ChargesCog(commands.Cog):
     @wiwi.command(name="cancel", description="Cancel a charge (creator only)")
     @app_commands.describe(charge_id="Charge ID (see /wiwi charges)")
     async def cancel(self, interaction: discord.Interaction, charge_id: int):
-        if not db.cancel_charge(charge_id, str(interaction.user.id)):
+        if not await db.cancel_charge(charge_id, str(interaction.user.id)):
             await interaction.response.send_message(
                 "Cancel failed — may not be your charge, already confirmed, or invalid ID",
                 ephemeral=True,
@@ -86,8 +86,7 @@ class ChargesCog(commands.Cog):
         await interaction.response.send_message(
             f"✅ Cancelled charge `#{charge_id}`", ephemeral=True
         )
-        # Try to disable buttons on the original message
-        charge = db.get_charge(charge_id)
+        charge = await db.get_charge(charge_id)
         if charge and charge["message_id"]:
             await self._try_disable_message(charge)
 
@@ -107,7 +106,7 @@ class ChargesCog(commands.Cog):
         if amount <= 0:
             await interaction.response.send_message("Amount must be > 0", ephemeral=True)
             return
-        if not db.edit_charge(charge_id, str(interaction.user.id), title, amount):
+        if not await db.edit_charge(charge_id, str(interaction.user.id), title, amount):
             await interaction.response.send_message(
                 "Edit failed — may not be your charge or already confirmed/cancelled",
                 ephemeral=True,
@@ -116,7 +115,7 @@ class ChargesCog(commands.Cog):
         await interaction.response.send_message(
             f"✅ Edited charge `#{charge_id}`", ephemeral=True
         )
-        charge = db.get_charge(charge_id)
+        charge = await db.get_charge(charge_id)
         if charge and charge["message_id"]:
             await self._try_refresh_message(charge)
 
@@ -129,7 +128,7 @@ class ChargesCog(commands.Cog):
                 "reminder_days must be between 1-30", ephemeral=True
             )
             return
-        db.set_reminder_days(str(interaction.guild_id), reminder_days)
+        await db.set_reminder_days(str(interaction.guild_id), reminder_days)
         await interaction.response.send_message(
             f"✅ Reminder set to: {reminder_days} days", ephemeral=True
         )
@@ -155,8 +154,6 @@ class ChargesCog(commands.Cog):
             pass
 
     async def _try_refresh_message(self, charge) -> None:
-        from views import ChargeView, build_charge_embed, _resolve_members
-
         try:
             channel = self.bot.get_channel(int(charge["channel_id"]))
             if channel is None:
